@@ -2,10 +2,11 @@ import streamlit as st
 import google.generativeai as genai
 import os
 import shutil
+import tempfile
 from git import Repo
 
 from langchain_community.document_loaders import DirectoryLoader, TextLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter, Language
 from langchain_community.vectorstores import FAISS
 from langchain_huggingface import HuggingFaceEmbeddings
 
@@ -18,18 +19,24 @@ if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
 if "vector_db" not in st.session_state:
     st.session_state.vector_db = None
+if "repo_path" not in st.session_state:
+    st.session_state.repo_path = None
 
-# Local Embeddings (Runs fast and free)
 @st.cache_resource
 def get_embeddings():
     return HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
 
 embeddings = get_embeddings()
 
+# Clean up temporary directory on session reset or change
+def cleanup_repo():
+    if st.session_state.repo_path and os.path.exists(st.session_state.repo_path):
+        shutil.rmtree(st.session_state.repo_path, ignore_errors=True)
+    st.session_state.repo_path = None
+
 # --- SIDEBAR ---
 with st.sidebar:
     st.header("⚙️ Configuration")
-    # Using password type so it's hidden on your portfolio
     gemini_key = st.text_input("Gemini API Key", type="password")
     repo_url = st.text_input("GitHub Repo URL", placeholder="https://github.com/user/repo")
 
@@ -39,33 +46,44 @@ with st.sidebar:
         else:
             with st.spinner("Cloning & Indexing..."):
                 try:
-                    repo_path = os.path.abspath("./cloned_repo")
-                    if os.path.exists(repo_path):
-                        shutil.rmtree(repo_path, ignore_errors=True)
+                    cleanup_repo()  # Clear prior session repo if it exists
                     
-                    Repo.clone_from(repo_url, to_path=repo_path)
+                    # Create isolated session directory so multiple users don't clash
+                    st.session_state.repo_path = tempfile.mkdtemp(prefix="rag_repo_")
+                    Repo.clone_from(repo_url, to_path=st.session_state.repo_path)
                     
-                    # Stable Text Loader for Python files
-                    loader = DirectoryLoader(
-                        repo_path, 
-                        glob="**/*.py", 
-                        loader_cls=TextLoader,
-                        show_progress=True
-                    )
-                    docs = loader.load()
+                    # Target multiple code extensions instead of just .py
+                    docs = []
+                    extensions = ["py", "js", "ts", "cpp", "go", "java", "md", "txt"]
+                    
+                    for ext in extensions:
+                        loader = DirectoryLoader(
+                            st.session_state.repo_path, 
+                            glob=f"**/*.{ext}", 
+                            loader_cls=TextLoader,
+                            loader_kwargs={"encoding": "utf-8"},
+                            show_progress=False
+                        )
+                        docs.extend(loader.load())
                     
                     if not docs:
-                        st.warning("No Python files found in this repository.")
+                        st.warning("No supported code or text files found in this repository.")
                     else:
-                        splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=150)
+                        # Use code-aware splitting logic
+                        splitter = RecursiveCharacterTextSplitter.from_language(
+                            language=Language.PYTHON, 
+                            chunk_size=1200, 
+                            chunk_overlap=200
+                        )
                         chunks = splitter.split_documents(docs)
                         
                         st.session_state.vector_db = FAISS.from_documents(chunks, embeddings)
-                        st.success(f"Successfully indexed {len(docs)} files!")
+                        st.success(f"Successfully indexed {len(docs)} codebase files!")
                 except Exception as e:
                     st.error(f"Error during indexing: {e}")
 
     if st.button("Reset Session"):
+        cleanup_repo()
         st.session_state.chat_history = []
         st.session_state.vector_db = None
         st.rerun()
@@ -87,18 +105,34 @@ if user_input := st.chat_input("Ask about the codebase..."):
             with st.spinner("Analyzing..."):
                 try:
                     genai.configure(api_key=gemini_key)
-                    model = genai.GenerativeModel('gemini-2.5-flash')
                     
+                    # Setup Gemini model
+                    model = genai.GenerativeModel(
+                        model_name='gemini-2.5-flash',
+                        system_instruction="You are an expert software engineering assistant. Synthesize code logic across codebase snippets accurately."
+                    )
+                    
+                    # RAG Context Retrieval
                     context = ""
                     if st.session_state.vector_db:
-                        results = st.session_state.vector_db.similarity_search(user_input, k=3)
-                        context = "\n\nCODE CONTEXT:\n" + "\n---\n".join([d.page_content for d in results])
+                        results = st.session_state.vector_db.similarity_search(user_input, k=4)
+                        # Include filenames in the context so the AI knows where the code is from
+                        context = "\n\nRelevant Code Snippets:\n" + "\n---\n".join([
+                            f"Source: {os.path.basename(d.metadata.get('source', 'unknown'))}\n{d.page_content}" 
+                            for d in results
+                        ])
 
-                    # Build prompt with history so it doesn't forget
-                    history_text = "\n".join([f"{m['role']}: {m['text']}" for m in st.session_state.chat_history[-5:]])
-                    full_prompt = f"Previous Chat:\n{history_text}\n\nUser Question: {user_input}\n{context}\n\nAnswer the question based on the code context if provided."
+                    full_prompt = f"User Question: {user_input}\n{context}\n\nAnswer the question analytically using the code snippets above."
                     
-                    response = model.generate_content(full_prompt)
+                    # Format history for Gemini's native chat feature
+                    api_history = []
+                    for m in st.session_state.chat_history[-6:-1]: 
+                        role = "user" if m["role"] == "user" else "model"
+                        api_history.append({"role": role, "parts": [m["text"]]})
+                    
+                    chat = model.start_chat(history=api_history)
+                    response = chat.send_message(full_prompt)
+                    
                     st.markdown(response.text)
                     st.session_state.chat_history.append({"role": "assistant", "text": response.text})
                 except Exception as e:
